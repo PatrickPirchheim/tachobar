@@ -22,7 +22,7 @@ use std::path::Path;
 use config::{Config, Segment};
 use currency::FxTable;
 use input::Input;
-use pricing::{PriceTable, Source};
+use pricing::{PriceTable, Source, Speed};
 use render::{Painter, Report};
 
 /// Everything besides stdin that affects a render, so tests can pin it down.
@@ -82,17 +82,14 @@ fn family_name(model_id: &str) -> String {
     let id = pricing::normalize_model_id(model_id);
     let parts: Vec<&str> = id.split('-').collect();
     let numeric = |p: &&str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
-    let family = match parts.get(1) {
-        Some(&"opus") => "Opus",
-        Some(&"sonnet") => "Sonnet",
-        Some(&"haiku") => "Haiku",
-        Some(&"fable") => "Fable",
-        _ => return model_id.to_string(),
-    };
     match parts.as_slice() {
-        ["claude", _, major] if numeric(major) => format!("{family} {major}"),
-        ["claude", _, major, minor] if numeric(major) && numeric(minor) => {
-            format!("{family} {major}.{minor}")
+        ["claude", family, version @ ..]
+            if family.starts_with(|c: char| c.is_ascii_lowercase())
+                && (1..=2).contains(&version.len())
+                && version.iter().all(numeric) =>
+        {
+            let (first, rest) = family.split_at(1);
+            format!("{}{rest} {}", first.to_ascii_uppercase(), version.join("."))
         }
         _ => model_id.to_string(),
     }
@@ -154,32 +151,19 @@ pub fn build_report(input: &Input, env: &Env) -> Report {
         .context_tokens()
         .or_else(|| transcript.and_then(transcript::context_tokens_from_tail));
 
-    let price_per_mtok = price
-        .and_then(|(key, p)| {
-            if input.fast_mode == Some(true) {
-                let f = env.prices.fast_price(key)?;
-                Some((f.input_cost_per_token, f.output_cost_per_token))
-            } else {
-                let r = p.rates(context_tokens.unwrap_or(0))?;
-                Some((r.input, r.output))
-            }
-        })
-        .map(|(input, output)| (input * 1e6, output * 1e6));
-
-    let needs_transcripts = cfg.segments.contains(&Segment::Burn);
-    let usage = match (transcript, &input.session_id) {
-        (Some(t), Some(id)) if needs_transcripts => Some(transcript::session_usage(t, id)),
-        _ => None,
+    let speed = if input.fast_mode == Some(true) {
+        Speed::Fast
+    } else {
+        Speed::Standard
     };
+    let price_per_mtok = price
+        .and_then(|(key, p)| env.prices.rates(key, p, speed, context_tokens.unwrap_or(0)))
+        .map(|r| (r.input * 1e6, r.output * 1e6));
 
     let cost_usd = input.cost.total_cost_usd;
-    let burn = match (
-        &input.session_id,
-        cost_usd,
-        cfg.segments.contains(&Segment::Burn),
-    ) {
-        (Some(id), Some(usd), true) => {
-            let tokens = usage.map_or(0, |u| u.main_tokens + u.subagent_tokens);
+    let burn = match (&input.session_id, cost_usd) {
+        (Some(id), Some(usd)) if cfg.segments.contains(&Segment::Burn) => {
+            let tokens = transcript.map_or(0, |t| transcript::session_tokens(t, id));
             burn::record(id, env.now, usd, tokens)
         }
         _ => None,

@@ -245,8 +245,8 @@ against transcripts.
    block (thinking, text, tool call), and each line repeats the same usage.
    Lines are deduplicated by `message.id` + `requestId`, so each API response
    is counted once.
-6. **Caching.** A finished subagent transcript never changes, so its token
-   count is cached by file size and modification time and parsed only once.
+6. **Caching.** For the burn rate, each transcript's read position and token
+   count are cached per session, so only newly written lines are read.
 7. **Currency.** USD amounts are converted with the latest ECB reference
    rate from [frankfurter.app](https://frankfurter.app).
 

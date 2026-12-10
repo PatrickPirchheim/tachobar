@@ -13,6 +13,12 @@ All notable changes to this project are documented here. The format follows
 - The price segment follows the rates in effect: Haiku 5.5 over 100,000 tokens
   and fast mode showed the standard price.
 - A raw Fable model id shows family and version (`Fable 5.2`).
+- Cached scans of sessions idle for a week are deleted instead of kept forever.
+
+### Changed
+
+- Running subagent transcripts are read incrementally instead of in full on
+  every render.
 
 ## [0.1.6]
 

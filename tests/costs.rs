@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use tachobar::pricing::{PriceFile, PriceTable, Priced, Source, Usage};
-use tachobar::transcript::{self, file_cost, session_usage};
+use tachobar::transcript::{self, file_cost, session_tokens};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -118,7 +118,7 @@ fn session_totals_and_cache_reuse() {
     isolate();
     let p = prices();
     let main = fixtures().join("session/sess-1.jsonl");
-    let u = session_usage(&main, "sess-1-test");
+    let tokens = session_tokens(&main, "sess-1-test");
     let subagent_tokens: u64 = [
         "agent-a.jsonl",
         "agent-b.jsonl",
@@ -129,10 +129,8 @@ fn session_totals_and_cache_reuse() {
     .iter()
     .map(|f| file_cost(&subagent(f), &p).tokens)
     .sum();
-    assert_eq!(u.subagent_tokens, subagent_tokens);
-    assert_eq!(u.main_tokens, 8 + 682 + 231_276 + 22_241);
-    let again = session_usage(&main, "sess-1-test");
-    assert_eq!(again, u);
+    assert_eq!(tokens, subagent_tokens + 8 + 682 + 231_276 + 22_241);
+    assert_eq!(session_tokens(&main, "sess-1-test"), tokens);
 }
 
 #[test]

@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use crate::paths;
 use crate::pricing::{Geo, PriceTable, Priced, Speed, Tier, Usage};
@@ -219,16 +218,6 @@ pub fn file_cost(path: &Path, prices: &PriceTable) -> CostSum {
     }
 }
 
-fn file_tokens(path: &Path) -> u64 {
-    match File::open(path) {
-        Ok(f) => read_entries(BufReader::new(f))
-            .iter()
-            .map(|e| e.usage.total_tokens())
-            .sum(),
-        Err(_) => 0,
-    }
-}
-
 /// `<dir>/<session-id>.jsonl` -> `<dir>/<session-id>/subagents`.
 pub fn subagents_dir(transcript: &Path) -> Option<PathBuf> {
     let stem = transcript.file_stem()?;
@@ -251,122 +240,61 @@ fn agent_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Incremental scan state of one transcript (for burn-rate tokens).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-struct FileStamp {
-    size: u64,
-    mtime: u64,
-    tokens: u64,
-}
-
-/// Per-session cache so finished subagent transcripts are parsed once.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct SessionCache {
-    #[serde(default)]
-    subagents: BTreeMap<String, FileStamp>,
-    #[serde(default)]
-    main: MainScan,
-}
-
-/// Incremental scan state of the main transcript (for burn-rate tokens).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-struct MainScan {
+struct Scan {
     offset: u64,
     tokens: u64,
     last_key: Option<String>,
 }
 
 fn session_cache_path(session_id: &str) -> PathBuf {
-    paths::cache_dir()
-        .join("sessions")
-        .join(format!("{}.json", paths::sanitize(session_id)))
+    paths::sessions_dir().join(format!("{}.json", paths::sanitize(session_id)))
 }
 
-fn stamp(meta: &fs::Metadata) -> (u64, u64) {
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    (meta.len(), mtime)
-}
-
-/// Tokens of the main conversation and of its subagents, for the burn rate.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct SessionUsage {
-    pub subagent_tokens: u64,
-    /// Tokens of the main conversation so far (deduplicated).
-    pub main_tokens: u64,
-}
-
-/// Token counts of all subagent transcripts plus a running count of the main
-/// transcript. Files whose size and mtime are unchanged are served from the
-/// per-session cache; only growing files are re-read.
-pub fn session_usage(transcript: &Path, session_id: &str) -> SessionUsage {
+/// Tokens of the main conversation and all its agents, for the burn rate. The
+/// per-session cache keeps each file's scan state, so only appended bytes are
+/// read.
+pub fn session_tokens(transcript: &Path, session_id: &str) -> u64 {
     let cache_path = session_cache_path(session_id);
-    let mut cache: SessionCache = fs::read(&cache_path)
+    let before: BTreeMap<String, Scan> = fs::read(&cache_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    let before_subs = cache.subagents.clone();
-    let before_main = cache.main.clone();
 
-    let mut out = SessionUsage::default();
-    let mut seen = Vec::new();
+    let mut files = vec![transcript.to_path_buf()];
     if let Some(dir) = subagents_dir(transcript) {
-        let mut files = Vec::new();
         agent_files(&dir, &mut files);
-        for path in files {
-            let name = path
-                .strip_prefix(&dir)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned();
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
-            };
-            let (size, mtime) = stamp(&meta);
-            let tokens = match cache.subagents.get(&name) {
-                Some(s) if s.size == size && s.mtime == mtime => s.tokens,
-                _ => {
-                    let tokens = file_tokens(&path);
-                    cache.subagents.insert(
-                        name.clone(),
-                        FileStamp {
-                            size,
-                            mtime,
-                            tokens,
-                        },
-                    );
-                    tokens
-                }
-            };
-            out.subagent_tokens += tokens;
-            seen.push(name);
-        }
     }
-    cache.subagents.retain(|k, _| seen.contains(k));
+    let mut scans = BTreeMap::new();
+    for path in files {
+        let key = path.to_string_lossy().into_owned();
+        let mut scan = before.get(&key).cloned().unwrap_or_default();
+        scan_file(&path, &mut scan);
+        scans.insert(key, scan);
+    }
 
-    scan_main(transcript, &mut cache.main);
-    out.main_tokens = cache.main.tokens;
-
-    if cache.subagents != before_subs || cache.main != before_main {
-        if let Ok(bytes) = serde_json::to_vec(&cache) {
+    if scans != before {
+        if let Ok(bytes) = serde_json::to_vec(&scans) {
             let _ = paths::write_atomic(&cache_path, &bytes);
         }
     }
-    out
+    scans.values().map(|s| s.tokens).sum()
 }
 
 /// Read only the bytes appended since the last scan.
-fn scan_main(path: &Path, state: &mut MainScan) {
-    let Ok(mut f) = File::open(path) else { return };
-    let Ok(len) = f.metadata().map(|m| m.len()) else {
+fn scan_file(path: &Path, state: &mut Scan) {
+    let Ok(len) = fs::metadata(path).map(|m| m.len()) else {
         return;
     };
     if len < state.offset {
-        *state = MainScan::default(); // truncated or replaced
+        *state = Scan::default(); // truncated or replaced
     }
-    if len == state.offset || f.seek(SeekFrom::Start(state.offset)).is_err() {
+    if len == state.offset {
+        return;
+    }
+    let Ok(mut f) = File::open(path) else { return };
+    if f.seek(SeekFrom::Start(state.offset)).is_err() {
         return;
     }
     let mut buf = Vec::with_capacity((len - state.offset) as usize);
@@ -382,8 +310,6 @@ fn scan_main(path: &Path, state: &mut MainScan) {
         let Some((key, entry)) = parse_line(line) else {
             continue;
         };
-        // Code mode writes zero-usage `<synthetic>` lines for inner tool calls
-        // between the content blocks of one response.
         if entry.usage.is_empty() || (key.is_some() && key == state.last_key) {
             continue;
         }
@@ -437,30 +363,30 @@ mod tests {
     }
 
     #[test]
-    fn scan_main_is_incremental_and_deduped() {
+    fn scan_is_incremental_and_deduped() {
         let dir = crate::testutil::tempdir();
         let p = dir.path().join("s.jsonl");
         let (first, rest) = DUP.split_at(DUP.find('\n').unwrap() + 1);
         fs::write(&p, first).unwrap();
-        let mut st = MainScan::default();
-        scan_main(&p, &mut st);
+        let mut st = Scan::default();
+        scan_file(&p, &mut st);
         assert_eq!(st.tokens, 162);
         fs::write(&p, DUP).unwrap();
         let _ = rest;
-        scan_main(&p, &mut st);
+        scan_file(&p, &mut st);
         assert_eq!(st.tokens, 162 + 13);
         assert_eq!(st.offset, DUP.len() as u64);
     }
 
     #[test]
-    fn scan_main_counts_code_mode_response_once() {
+    fn scan_counts_code_mode_response_once() {
         let dir = crate::testutil::tempdir();
         let p = dir.path().join("s.jsonl");
         let block = DUP.lines().next().unwrap();
         let inner = r#"{"type":"assistant","isVirtual":true,"message":{"id":"v1","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}"#;
         fs::write(&p, format!("{block}\n{inner}\n{block}\n")).unwrap();
-        let mut st = MainScan::default();
-        scan_main(&p, &mut st);
+        let mut st = Scan::default();
+        scan_file(&p, &mut st);
         assert_eq!(st.tokens, 162);
     }
 
@@ -470,8 +396,8 @@ mod tests {
         let p = dir.path().join("s.jsonl");
         let first_len = DUP.find('\n').unwrap() + 1;
         fs::write(&p, &DUP[..first_len + 20]).unwrap();
-        let mut st = MainScan::default();
-        scan_main(&p, &mut st);
+        let mut st = Scan::default();
+        scan_file(&p, &mut st);
         assert_eq!(st.offset, first_len as u64);
     }
 

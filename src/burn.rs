@@ -100,11 +100,12 @@ pub fn record(session_id: &str, now: f64, usd: f64, tokens: u64) -> Option<Rate>
     }
     if is_new {
         prune(&dir, now as u64);
+        prune(&paths::sessions_dir(), now as u64);
     }
     rate(&samples)
 }
 
-/// Delete sample files of long-idle sessions. Runs when a new session starts.
+/// Delete per-session files of long-idle sessions. Runs when a new session starts.
 fn prune(dir: &Path, now: u64) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for ent in rd.flatten() {

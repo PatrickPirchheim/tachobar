@@ -358,30 +358,41 @@ impl PriceTable {
             .copied()
     }
 
-    /// Price one response with every modifier it reports: fast mode, US-only
-    /// inference, batch/priority tier. `None` if it cannot be priced at all
-    /// (unknown model, unknown speed, missing fast-mode or search price).
-    pub fn price(&self, model_id: &str, u: &Usage) -> Option<Priced> {
-        let (key, p) = self.lookup(model_id)?;
-        let mut estimate = u.cache_ttl_unknown;
-        let r = match u.speed {
-            Speed::Standard => p.rates(u.prompt_tokens())?,
+    /// Rates of one request at its speed and prompt size.
+    pub fn rates(
+        &self,
+        key: &str,
+        p: &ModelPrice,
+        speed: Speed,
+        prompt_tokens: u64,
+    ) -> Option<Rates> {
+        match speed {
+            Speed::Standard => p.rates(prompt_tokens),
             Speed::Fast => {
                 // Fast mode has one price across the whole context window;
                 // cache multipliers apply on top of the fast input price.
                 let f = self.fast_price(key)?;
                 let base = p.rates(0)?;
                 let k = f.input_cost_per_token / base.input;
-                Rates {
+                Some(Rates {
                     input: f.input_cost_per_token,
                     output: f.output_cost_per_token,
                     cache_write_5m: base.cache_write_5m * k,
                     cache_write_1h: base.cache_write_1h * k,
                     cache_read: base.cache_read * k,
-                }
+                })
             }
-            Speed::Unknown => return None,
-        };
+            Speed::Unknown => None,
+        }
+    }
+
+    /// Price one response with every modifier it reports: fast mode, US-only
+    /// inference, batch/priority tier. `None` if it cannot be priced at all
+    /// (unknown model, unknown speed, missing fast-mode or search price).
+    pub fn price(&self, model_id: &str, u: &Usage) -> Option<Priced> {
+        let (key, p) = self.lookup(model_id)?;
+        let mut estimate = u.cache_ttl_unknown;
+        let r = self.rates(key, p, u.speed, u.prompt_tokens())?;
         let mut multiplier = 1.0;
         match u.geo {
             Geo::Global => {}
