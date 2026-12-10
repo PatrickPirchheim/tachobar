@@ -21,7 +21,7 @@ echo '{"model":{"id":"claude-opus-5-5","display_name":"Opus 5.5"},"cost":{"total
 ## Ground rules
 
 - **Cost accuracy first.** Any change to pricing logic needs a test with a
-  hand-computed expected value, like those in `tests/costs.rs`. Show the
+  hand-computed expected value, like those in `src/pricing.rs`. Show the
   arithmetic in a comment.
 - **Never guess silently.** If something cannot be priced, it must show up in
   the status line (`?`, `+`, or a `[note]`).
@@ -40,7 +40,7 @@ cargo run -q -- snapshot data/
 ```
 
 This rewrites `data/pricing-snapshot.json` (Claude entries from litellm, plus
-fast-mode prices and the data residency multiplier from Anthropic's pricing
+fast-mode prices from Anthropic's pricing
 page) and `data/fx-snapshot.json` (ECB rates with USD as the base). It fails
 instead of writing partial data if any source cannot be read or parsed.
 

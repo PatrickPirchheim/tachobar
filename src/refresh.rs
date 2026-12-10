@@ -5,6 +5,7 @@
 //! and renders with what it has. At most one attempt per hour is made, so an
 //! offline machine does not spawn a process on every render.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -12,7 +13,7 @@ use std::process::{Command, Stdio};
 use crate::currency::{self, FxFile};
 use crate::http;
 use crate::paths;
-use crate::pricing::{self, PriceFile, PriceTable};
+use crate::pricing::{self, PriceFile, PriceTable, TokenPrice};
 
 const MAX_AGE_SECS: u64 = 24 * 3600;
 const RETRY_SECS: u64 = 3600;
@@ -21,8 +22,8 @@ fn attempt_marker() -> PathBuf {
     paths::cache_dir().join("refresh-attempt")
 }
 
-/// litellm prices plus the modifiers from Anthropic's pricing page. If the
-/// page cannot be read or fails validation, the modifiers already in use
+/// litellm prices plus the fast mode prices from Anthropic's pricing page. If the
+/// page cannot be read or fails validation, the prices already in use
 /// (last download or bundled snapshot) are kept and the second value says why.
 pub fn fetch_pricing() -> Result<(PriceFile, Option<String>), String> {
     let body = http::get(pricing::LITELLM_URL)?;
@@ -33,20 +34,16 @@ pub fn fetch_pricing() -> Result<(PriceFile, Option<String>), String> {
         fetched_at: paths::now_secs(),
         models,
         fast_mode: current.fast_mode,
-        inference_geo_us_multiplier: current.inference_geo_us_multiplier,
     };
     let page = http::get(pricing::ANTHROPIC_PRICING_URL)
         .and_then(|md| pricing::parse_anthropic_pricing(&md))
         .and_then(|m| validate_fast_mode(&file, m));
     let warning = match page {
         Ok(m) => {
-            file.fast_mode = m.fast_mode;
-            file.inference_geo_us_multiplier = m.inference_geo_us_multiplier;
+            file.fast_mode = m;
             None
         }
-        Err(e) => Some(format!(
-            "kept previous fast mode / data residency prices: {e}"
-        )),
+        Err(e) => Some(format!("kept previous fast mode prices: {e}")),
     };
     Ok((file, warning))
 }
@@ -55,9 +52,9 @@ pub fn fetch_pricing() -> Result<(PriceFile, Option<String>), String> {
 /// the standard price, but not absurdly more.
 fn validate_fast_mode(
     file: &PriceFile,
-    m: pricing::PageModifiers,
-) -> Result<pricing::PageModifiers, String> {
-    for (id, f) in &m.fast_mode {
+    m: BTreeMap<String, TokenPrice>,
+) -> Result<BTreeMap<String, TokenPrice>, String> {
+    for (id, f) in &m {
         let Some(base) = file.models.get(id) else {
             continue; // not in litellm yet: kept, used once litellm has the model
         };

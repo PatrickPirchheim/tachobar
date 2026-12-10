@@ -82,16 +82,14 @@ fn family_name(model_id: &str) -> String {
     let id = pricing::normalize_model_id(model_id);
     let parts: Vec<&str> = id.split('-').collect();
     let numeric = |p: &&str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
-    let family = match parts.get(1) {
-        Some(&"opus") => "Opus",
-        Some(&"sonnet") => "Sonnet",
-        Some(&"haiku") => "Haiku",
-        _ => return model_id.to_string(),
-    };
     match parts.as_slice() {
-        ["claude", _, major] if numeric(major) => format!("{family} {major}"),
-        ["claude", _, major, minor] if numeric(major) && numeric(minor) => {
-            format!("{family} {major}.{minor}")
+        ["claude", family, version @ ..]
+            if family.starts_with(|c: char| c.is_ascii_lowercase())
+                && (1..=2).contains(&version.len())
+                && version.iter().all(numeric) =>
+        {
+            let (first, rest) = family.split_at(1);
+            format!("{}{rest} {}", first.to_ascii_uppercase(), version.join("."))
         }
         _ => model_id.to_string(),
     }
@@ -113,14 +111,10 @@ pub fn build_report(input: &Input, env: &Env) -> Report {
         .clone()
         .filter(|n| !n.is_empty() && *n != model_id)
         .unwrap_or_else(|| family_name(&model_id));
-    let price = env.prices.lookup(&model_id).map(|(_, p)| p);
+    let price = env.prices.lookup(&model_id);
     if price.is_none() && !model_id.is_empty() {
         notes.push(format!("unpriced model {model_id}"));
     }
-    let price_per_mtok = price
-        .and_then(|p| p.rates(0))
-        .map(|r| (r.input * 1e6, r.output * 1e6));
-
     let stale_secs = cfg.thresholds.stale_days * 86_400;
     let price_age = env.prices.age_secs(now);
     if price_age > stale_secs {
@@ -146,7 +140,7 @@ pub fn build_report(input: &Input, env: &Env) -> Report {
 
     let context_size = input
         .context_size()
-        .or_else(|| price.and_then(|p| p.max_input_tokens))
+        .or_else(|| price.and_then(|(_, p)| p.max_input_tokens))
         .unwrap_or(200_000);
     let transcript = input
         .transcript_path
@@ -157,20 +151,17 @@ pub fn build_report(input: &Input, env: &Env) -> Report {
         .context_tokens()
         .or_else(|| transcript.and_then(transcript::context_tokens_from_tail));
 
-    let needs_transcripts = cfg.segments.contains(&Segment::Burn);
-    let usage = match (transcript, &input.session_id) {
-        (Some(t), Some(id)) if needs_transcripts => Some(transcript::session_usage(t, id)),
-        _ => None,
-    };
+    let price_per_mtok = price
+        .and_then(|(key, p)| {
+            let fast = input.fast_mode == Some(true);
+            env.prices.price(key, p, fast, context_tokens.unwrap_or(0))
+        })
+        .map(|r| (r.input_cost_per_token * 1e6, r.output_cost_per_token * 1e6));
 
     let cost_usd = input.cost.total_cost_usd;
-    let burn = match (
-        &input.session_id,
-        cost_usd,
-        cfg.segments.contains(&Segment::Burn),
-    ) {
-        (Some(id), Some(usd), true) => {
-            let tokens = usage.map_or(0, |u| u.main_tokens + u.subagent_tokens);
+    let burn = match (&input.session_id, cost_usd) {
+        (Some(id), Some(usd)) if cfg.segments.contains(&Segment::Burn) => {
+            let tokens = transcript.map_or(0, |t| transcript::session_tokens(t, id));
             burn::record(id, env.now, usd, tokens)
         }
         _ => None,

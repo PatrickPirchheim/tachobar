@@ -131,6 +131,11 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     })
 }
 
+/// Per-session transcript scan caches.
+pub fn sessions_dir() -> PathBuf {
+    cache_dir().join("sessions")
+}
+
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -3,18 +3,15 @@
 //! Each assistant API response is written as one line per content block
 //! (thinking, text, tool_use...), and every one of those lines repeats the
 //! same `message.id`, `requestId` and `usage`. Summing lines naively counts a
-//! response two or three times, so usage is deduplicated by
-//! `(message.id, requestId)` and the last copy wins.
+//! response two or three times, so consecutive lines of one response count once.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use crate::paths;
-use crate::pricing::{Geo, PriceTable, Priced, Speed, Tier, Usage};
 
 #[derive(Deserialize)]
 struct Line {
@@ -29,12 +26,11 @@ struct Line {
 #[derive(Deserialize)]
 struct Message {
     id: Option<String>,
-    model: Option<String>,
-    usage: Option<RawUsage>,
+    usage: Option<Usage>,
 }
 
-#[derive(Deserialize, Default)]
-struct RawUsage {
+#[derive(Deserialize)]
+struct Usage {
     #[serde(default)]
     input_tokens: u64,
     #[serde(default)]
@@ -43,190 +39,45 @@ struct RawUsage {
     cache_creation_input_tokens: u64,
     #[serde(default)]
     cache_read_input_tokens: u64,
-    cache_creation: Option<CacheCreation>,
-    server_tool_use: Option<ServerToolUse>,
-    speed: Option<String>,
-    inference_geo: Option<String>,
-    service_tier: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
-struct CacheCreation {
-    #[serde(default)]
-    ephemeral_5m_input_tokens: u64,
-    #[serde(default)]
-    ephemeral_1h_input_tokens: u64,
-}
+impl Usage {
+    fn prompt_tokens(&self) -> u64 {
+        self.input_tokens + self.cache_creation_input_tokens + self.cache_read_input_tokens
+    }
 
-#[derive(Deserialize, Default)]
-struct ServerToolUse {
-    #[serde(default)]
-    web_search_requests: u64,
-}
-
-impl RawUsage {
-    fn to_usage(&self) -> Usage {
-        // The API splits cache writes by TTL in `cache_creation`. Without that
-        // split the TTL is unknown: count them as 5-minute writes (the cheaper
-        // rate, so a lower bound) and flag the result as an estimate.
-        let split = self
-            .cache_creation
-            .as_ref()
-            .filter(|cc| cc.ephemeral_5m_input_tokens + cc.ephemeral_1h_input_tokens > 0);
-        let (w5, w1h, ttl_unknown) = match split {
-            Some(cc) => (
-                cc.ephemeral_5m_input_tokens,
-                cc.ephemeral_1h_input_tokens,
-                false,
-            ),
-            None => (
-                self.cache_creation_input_tokens,
-                0,
-                self.cache_creation_input_tokens > 0,
-            ),
-        };
-        let speed = match self.speed.as_deref() {
-            None | Some("standard") => Speed::Standard,
-            Some("fast") => Speed::Fast,
-            Some(_) => Speed::Unknown,
-        };
-        let geo = match self.inference_geo.as_deref() {
-            None | Some("global" | "not_available" | "") => Geo::Global,
-            Some("us") => Geo::Us,
-            Some(_) => Geo::Unknown,
-        };
-        let tier = match self.service_tier.as_deref() {
-            None | Some("standard") => Tier::Standard,
-            Some("batch") => Tier::Batch,
-            Some("priority") => Tier::Priority,
-            Some(_) => Tier::Unknown,
-        };
-        Usage {
-            input: self.input_tokens,
-            output: self.output_tokens,
-            cache_read: self.cache_read_input_tokens,
-            cache_write_5m: w5,
-            cache_write_1h: w1h,
-            web_search_requests: self
-                .server_tool_use
-                .as_ref()
-                .map_or(0, |s| s.web_search_requests),
-            cache_ttl_unknown: ttl_unknown,
-            speed,
-            geo,
-            tier,
-        }
+    fn total_tokens(&self) -> u64 {
+        self.prompt_tokens() + self.output_tokens
     }
 }
 
-/// One deduplicated API response.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Entry {
-    pub model: String,
-    pub usage: Usage,
-    pub sidechain: bool,
+struct Entry {
+    key: Option<String>,
+    usage: Usage,
+    sidechain: bool,
 }
 
-fn parse_line(line: &str) -> Option<(Option<String>, Entry)> {
+/// Usage of one transcript line. `None` without tokens, as in the zero-usage
+/// `<synthetic>` lines of errors and Code Mode's inner tool calls.
+fn parse_line(line: &str) -> Option<Entry> {
     // Cheap pre-filter: most lines (tool results, attachments) have no usage.
     if !line.contains("\"usage\"") {
         return None;
     }
     let l: Line = serde_json::from_str(line).ok()?;
     let msg = l.message?;
-    let raw = msg.usage?;
+    let usage = msg.usage.filter(|u| u.total_tokens() > 0)?;
     let key = match (&msg.id, &l.request_id) {
         (Some(m), Some(r)) => Some(format!("{m}:{r}")),
         (Some(m), None) => Some(m.clone()),
         (None, Some(r)) => Some(r.clone()),
         (None, None) => l.uuid.clone(),
     };
-    let entry = Entry {
-        model: msg.model.unwrap_or_default(),
-        usage: raw.to_usage(),
+    Some(Entry {
+        key,
+        usage,
         sidechain: l.is_sidechain,
-    };
-    Some((key, entry))
-}
-
-/// Parse and deduplicate all usage entries from a reader, in first-seen order.
-pub fn read_entries<R: BufRead>(reader: R) -> Vec<Entry> {
-    let mut order: Vec<Entry> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
-    for line in reader.lines().map_while(Result::ok) {
-        let Some((key, entry)) = parse_line(&line) else {
-            continue;
-        };
-        match key {
-            Some(k) => match index.get(&k) {
-                Some(&i) => order[i] = entry,
-                None => {
-                    index.insert(k, order.len());
-                    order.push(entry);
-                }
-            },
-            None => order.push(entry),
-        }
-    }
-    order
-}
-
-/// Aggregated, priced usage.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct CostSum {
-    pub usd: f64,
-    pub tokens: u64,
-    /// Responses that could not be priced (unknown model, missing price).
-    pub unpriced: u32,
-    /// Responses priced as a lower bound or list-price estimate (unknown
-    /// cache TTL, Priority Tier...).
-    pub estimated: u32,
-}
-
-impl CostSum {
-    pub fn add(&mut self, other: &CostSum) {
-        self.usd += other.usd;
-        self.tokens += other.tokens;
-        self.unpriced += other.unpriced;
-        self.estimated += other.estimated;
-    }
-}
-
-/// Price every entry with its own model's rates and modifiers.
-pub fn price_entries(entries: &[Entry], prices: &PriceTable) -> CostSum {
-    let mut sum = CostSum::default();
-    for e in entries {
-        if e.usage.is_empty() {
-            continue; // e.g. `<synthetic>` error messages
-        }
-        sum.tokens += e.usage.total_tokens();
-        match prices.price(&e.model, &e.usage) {
-            Some(Priced::Exact(usd)) => sum.usd += usd,
-            Some(Priced::Estimate(usd)) => {
-                sum.usd += usd;
-                sum.estimated += 1;
-            }
-            None => sum.unpriced += 1,
-        }
-    }
-    sum
-}
-
-pub fn file_cost(path: &Path, prices: &PriceTable) -> CostSum {
-    match File::open(path) {
-        Ok(f) => price_entries(&read_entries(BufReader::new(f)), prices),
-        Err(_) => CostSum::default(),
-    }
-}
-
-fn file_tokens(path: &Path) -> u64 {
-    match File::open(path) {
-        Ok(f) => read_entries(BufReader::new(f))
-            .iter()
-            .map(|e| e.usage.total_tokens())
-            .sum(),
-        Err(_) => 0,
-    }
+    })
 }
 
 /// `<dir>/<session-id>.jsonl` -> `<dir>/<session-id>/subagents`.
@@ -235,120 +86,77 @@ pub fn subagents_dir(transcript: &Path) -> Option<PathBuf> {
     Some(transcript.parent()?.join(stem).join("subagents"))
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-struct FileStamp {
-    size: u64,
-    mtime: u64,
-    tokens: u64,
+/// Collect every `agent-*.jsonl` under `dir`. Dynamic workflows keep theirs in
+/// `workflows/<run-id>/`.
+fn agent_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if ent.file_type().is_ok_and(|t| t.is_dir()) {
+            agent_files(&ent.path(), out);
+        } else if name.starts_with("agent-") && name.ends_with(".jsonl") {
+            out.push(ent.path());
+        }
+    }
 }
 
-/// Per-session cache so finished subagent transcripts are parsed once.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct SessionCache {
-    #[serde(default)]
-    subagents: BTreeMap<String, FileStamp>,
-    #[serde(default)]
-    main: MainScan,
-}
-
-/// Incremental scan state of the main transcript (for burn-rate tokens).
+/// Incremental scan state of one transcript (for burn-rate tokens).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-struct MainScan {
+struct Scan {
     offset: u64,
     tokens: u64,
     last_key: Option<String>,
 }
 
 fn session_cache_path(session_id: &str) -> PathBuf {
-    paths::cache_dir()
-        .join("sessions")
-        .join(format!("{}.json", paths::sanitize(session_id)))
+    paths::sessions_dir().join(format!("{}.json", paths::sanitize(session_id)))
 }
 
-fn stamp(meta: &fs::Metadata) -> (u64, u64) {
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    (meta.len(), mtime)
-}
-
-/// Tokens of the main conversation and of its subagents, for the burn rate.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct SessionUsage {
-    pub subagent_tokens: u64,
-    /// Tokens of the main conversation so far (deduplicated).
-    pub main_tokens: u64,
-}
-
-/// Token counts of all subagent transcripts plus a running count of the main
-/// transcript. Files whose size and mtime are unchanged are served from the
-/// per-session cache; only growing files are re-read.
-pub fn session_usage(transcript: &Path, session_id: &str) -> SessionUsage {
+/// Tokens of the main conversation and all its agents, for the burn rate. The
+/// per-session cache keeps each file's scan state, so only appended bytes are
+/// read.
+pub fn session_tokens(transcript: &Path, session_id: &str) -> u64 {
     let cache_path = session_cache_path(session_id);
-    let mut cache: SessionCache = fs::read(&cache_path)
+    let before: BTreeMap<String, Scan> = fs::read(&cache_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    let before_subs = cache.subagents.clone();
-    let before_main = cache.main.clone();
 
-    let mut out = SessionUsage::default();
-    let mut seen = Vec::new();
+    let mut files = vec![transcript.to_path_buf()];
     if let Some(dir) = subagents_dir(transcript) {
-        let files: Vec<_> = fs::read_dir(&dir)
-            .map(|rd| rd.flatten().collect())
-            .unwrap_or_default();
-        for ent in files {
-            let name = ent.file_name().to_string_lossy().into_owned();
-            if !(name.starts_with("agent-") && name.ends_with(".jsonl")) {
-                continue;
-            }
-            let Ok(meta) = ent.metadata() else { continue };
-            let (size, mtime) = stamp(&meta);
-            let tokens = match cache.subagents.get(&name) {
-                Some(s) if s.size == size && s.mtime == mtime => s.tokens,
-                _ => {
-                    let tokens = file_tokens(&ent.path());
-                    cache.subagents.insert(
-                        name.clone(),
-                        FileStamp {
-                            size,
-                            mtime,
-                            tokens,
-                        },
-                    );
-                    tokens
-                }
-            };
-            out.subagent_tokens += tokens;
-            seen.push(name);
-        }
+        agent_files(&dir, &mut files);
     }
-    cache.subagents.retain(|k, _| seen.contains(k));
+    let mut scans = BTreeMap::new();
+    for path in files {
+        let key = path.to_string_lossy().into_owned();
+        let mut scan = before.get(&key).cloned().unwrap_or_default();
+        scan_file(&path, &mut scan);
+        scans.insert(key, scan);
+    }
 
-    scan_main(transcript, &mut cache.main);
-    out.main_tokens = cache.main.tokens;
-
-    if cache.subagents != before_subs || cache.main != before_main {
-        if let Ok(bytes) = serde_json::to_vec(&cache) {
+    if scans != before {
+        if let Ok(bytes) = serde_json::to_vec(&scans) {
             let _ = paths::write_atomic(&cache_path, &bytes);
         }
     }
-    out
+    scans.values().map(|s| s.tokens).sum()
 }
 
 /// Read only the bytes appended since the last scan.
-fn scan_main(path: &Path, state: &mut MainScan) {
-    let Ok(mut f) = File::open(path) else { return };
-    let Ok(len) = f.metadata().map(|m| m.len()) else {
+fn scan_file(path: &Path, state: &mut Scan) {
+    let Ok(len) = fs::metadata(path).map(|m| m.len()) else {
         return;
     };
     if len < state.offset {
-        *state = MainScan::default(); // truncated or replaced
+        *state = Scan::default(); // truncated or replaced
     }
-    if len == state.offset || f.seek(SeekFrom::Start(state.offset)).is_err() {
+    if len == state.offset {
+        return;
+    }
+    let Ok(mut f) = File::open(path) else { return };
+    if f.seek(SeekFrom::Start(state.offset)).is_err() {
         return;
     }
     let mut buf = Vec::with_capacity((len - state.offset) as usize);
@@ -361,14 +169,14 @@ fn scan_main(path: &Path, state: &mut MainScan) {
     };
     let text = String::from_utf8_lossy(&buf[..=end]);
     for line in text.lines() {
-        let Some((key, entry)) = parse_line(line) else {
+        let Some(entry) = parse_line(line) else {
             continue;
         };
-        if key.is_some() && key == state.last_key {
+        if entry.key.is_some() && entry.key == state.last_key {
             continue;
         }
         state.tokens += entry.usage.total_tokens();
-        state.last_key = key;
+        state.last_key = entry.key;
     }
     state.offset += end as u64 + 1;
 }
@@ -388,10 +196,8 @@ pub fn context_tokens_from_tail(path: &Path) -> Option<u64> {
     text.lines()
         .rev()
         .filter_map(parse_line)
-        .find_map(|(_, e)| {
-            (!e.sidechain && !e.usage.is_empty() && e.model != "<synthetic>")
-                .then(|| e.usage.prompt_tokens())
-        })
+        .find(|e| !e.sidechain)
+        .map(|e| e.usage.prompt_tokens())
 }
 
 #[cfg(test)]
@@ -405,31 +211,31 @@ mod tests {
 "#;
 
     #[test]
-    fn dedupes_split_content_blocks() {
-        let e = read_entries(DUP.as_bytes());
-        assert_eq!(e.len(), 2);
-        assert_eq!(e[0].usage.cache_write_1h, 50);
-        assert_eq!(e[0].usage.cache_write_5m, 0);
-        // No TTL breakdown: counted as 5m writes and flagged.
-        assert_eq!(e[1].usage.cache_write_5m, 7);
-        assert!(e[1].usage.cache_ttl_unknown);
-        assert!(!e[0].usage.cache_ttl_unknown);
-    }
-
-    #[test]
-    fn scan_main_is_incremental_and_deduped() {
+    fn scan_is_incremental_and_deduped() {
         let dir = crate::testutil::tempdir();
         let p = dir.path().join("s.jsonl");
         let (first, rest) = DUP.split_at(DUP.find('\n').unwrap() + 1);
         fs::write(&p, first).unwrap();
-        let mut st = MainScan::default();
-        scan_main(&p, &mut st);
+        let mut st = Scan::default();
+        scan_file(&p, &mut st);
         assert_eq!(st.tokens, 162);
         fs::write(&p, DUP).unwrap();
         let _ = rest;
-        scan_main(&p, &mut st);
+        scan_file(&p, &mut st);
         assert_eq!(st.tokens, 162 + 13);
         assert_eq!(st.offset, DUP.len() as u64);
+    }
+
+    #[test]
+    fn scan_counts_code_mode_response_once() {
+        let dir = crate::testutil::tempdir();
+        let p = dir.path().join("s.jsonl");
+        let block = DUP.lines().next().unwrap();
+        let inner = r#"{"type":"assistant","isVirtual":true,"message":{"id":"v1","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}"#;
+        fs::write(&p, format!("{block}\n{inner}\n{block}\n")).unwrap();
+        let mut st = Scan::default();
+        scan_file(&p, &mut st);
+        assert_eq!(st.tokens, 162);
     }
 
     #[test]
@@ -438,8 +244,8 @@ mod tests {
         let p = dir.path().join("s.jsonl");
         let first_len = DUP.find('\n').unwrap() + 1;
         fs::write(&p, &DUP[..first_len + 20]).unwrap();
-        let mut st = MainScan::default();
-        scan_main(&p, &mut st);
+        let mut st = Scan::default();
+        scan_file(&p, &mut st);
         assert_eq!(st.offset, first_len as u64);
     }
 

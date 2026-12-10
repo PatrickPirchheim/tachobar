@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.7]
+
+### Fixed
+
+- Burn rate tokens include dynamic workflow agents, which were left out.
+- Burn rate tokens no longer count a Code Mode response twice.
+- The price segment follows the rates in effect: Haiku 5.5 over 100,000 tokens
+  and fast mode showed the standard price.
+- A raw Fable model id shows family and version (`Fable 5.2`).
+- Cached scans of sessions idle for a week are deleted instead of kept forever.
+
+### Changed
+
+- Running subagent transcripts are read incrementally instead of in full on
+  every render.
+
+- Bundled exchange rates and prices refreshed.
+
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659).
+
+### Removed
+
+- The per-response price calculation, which nothing on the status line used.
+
 ## [0.1.6]
 
 ### Fixed
