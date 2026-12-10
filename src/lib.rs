@@ -22,7 +22,7 @@ use std::path::Path;
 use config::{Config, Segment};
 use currency::FxTable;
 use input::Input;
-use pricing::{PriceTable, Source, Speed};
+use pricing::{PriceTable, Source};
 use render::{Painter, Report};
 
 /// Everything besides stdin that affects a render, so tests can pin it down.
@@ -151,14 +151,12 @@ pub fn build_report(input: &Input, env: &Env) -> Report {
         .context_tokens()
         .or_else(|| transcript.and_then(transcript::context_tokens_from_tail));
 
-    let speed = if input.fast_mode == Some(true) {
-        Speed::Fast
-    } else {
-        Speed::Standard
-    };
     let price_per_mtok = price
-        .and_then(|(key, p)| env.prices.rates(key, p, speed, context_tokens.unwrap_or(0)))
-        .map(|r| (r.input * 1e6, r.output * 1e6));
+        .and_then(|(key, p)| {
+            let fast = input.fast_mode == Some(true);
+            env.prices.price(key, p, fast, context_tokens.unwrap_or(0))
+        })
+        .map(|r| (r.input_cost_per_token * 1e6, r.output_cost_per_token * 1e6));
 
     let cost_usd = input.cost.total_cost_usd;
     let burn = match (&input.session_id, cost_usd) {

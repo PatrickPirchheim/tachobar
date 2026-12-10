@@ -20,6 +20,15 @@ All notable changes to this project are documented here. The format follows
 - Running subagent transcripts are read incrementally instead of in full on
   every render.
 
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659).
+
+### Removed
+
+- The per-response price calculation, which nothing on the status line used.
+
 ## [0.1.6]
 
 ### Fixed

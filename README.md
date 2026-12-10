@@ -16,7 +16,7 @@ that shows **what your session really costs**, in your own currency.
 | **1** `myproject`          | Name of the current directory.                                                                                                                                                                           |
 | **2** `Opus 5.5`           | The model. Its color follows its **output** price: green under $10 per 1M tokens, yellow from $10, orange from $25, red from $50 (adjustable).                                                            |
 | **3** `high`               | Reasoning effort: green `low`, yellow `medium`, orange `high`, red `xhigh`/`max`.                                                                                                                        |
-| **4** `€3.51/€17.54/M`     | List price per **1 million tokens**: input / output, in your currency. Cache reads and writes are priced from these (see below). `?/?/M` means the model is not in the price list yet.                    |
+| **4** `€3.51/€17.54/M`     | List price per **1 million tokens**: input / output, in your currency. `?/?/M` means the model is not in the price list yet.                    |
 | **5** `142k/1M ctx (14%)`  | Tokens **currently in the context window** / the window's size, and the share used. Green below 50%, yellow from 50%, orange from 80%, red from 95%. Time to `/compact` when it turns red.                 |
 | **6** `€11.20`             | **Session cost** so far at list price: Claude Code's `total_cost_usd`, which already includes all subagents. Same color as the model.                                                            |
 | **7** `327 tok/s`          | Burn rate: tokens processed per second over the last hour of samples, all kinds (input, cache, output), main conversation, subagents and workflow agents. Cache reads dominate, so this is throughput, not output speed.             |
@@ -204,56 +204,23 @@ Environment: `NO_COLOR`, `COLUMNS` (set by Claude Code, used for wrapping),
 **Session cost = Claude Code's `cost.total_cost_usd`, as sent on the status
 line.** That figure already includes subagent (Task tool) spend, so tachobar
 shows it as is and adds nothing. Claude Code computes it at list price (or
-from your `modelPricing` setting). Subagent transcripts are read only for
+from your `modelPricing` setting). Transcripts are read only for
 token counts, for the burn rate.
 
-The formula below is the per-response pricing used to check the figure
-against transcripts.
-
-1. **Per response,** in USD per token from litellm's
-   [`model_prices_and_context_window.json`](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json):
-
-   ```
-     input_tokens                 × input_cost_per_token
-   + output_tokens                × output_cost_per_token
-   + cache_creation.ephemeral_5m  × cache_creation_input_token_cost
-   + cache_creation.ephemeral_1h  × cache_creation_input_token_cost_above_1hr
-   + cache_read_input_tokens      × cache_read_input_token_cost
-   + web_search_requests          × search_context_cost_per_query
-   ```
-
-   If a request's prompt (input + cache reads + cache writes) is over 200k
-   tokens and the model has `*_above_200k_tokens` prices, those rates apply to
-   the whole request. If litellm lacks a cache price for a model, tachobar
-   uses Anthropic's published multipliers (1.25× input for 5-minute writes,
-   2× for 1-hour writes, 0.1× for reads).
-4. **Request modifiers**, read from each response's `usage`:
-   - **Fast mode** (`speed: "fast"`): the model's fast-mode input/output
-     prices from Anthropic's [pricing page](https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing)
-     (litellm does not carry them). Cache writes and reads scale with the
-     fast input price, and fast mode has one price across the whole context
-     window.
-   - **US-only inference** (`inference_geo: "us"`): the data residency
-     multiplier (currently 1.1×) on every token category.
-   - **Batch** (`service_tier: "batch"`): 50% off every token category.
-
-   Fast-mode prices and the data residency multiplier are re-read from the
-   pricing page on each daily refresh. The parser is strict: if the page
-   layout changes, the last good values stay in use, and `tachobar refresh`
-   says so.
-5. **Deduplication.** Claude Code writes one transcript line per content
-   block (thinking, text, tool call), and each line repeats the same usage.
-   Lines are deduplicated by `message.id` + `requestId`, so each API response
-   is counted once.
-6. **Caching.** For the burn rate, each transcript's read position and token
-   count are cached per session, so only newly written lines are read.
-7. **Currency.** USD amounts are converted with the latest ECB reference
-   rate from [frankfurter.app](https://frankfurter.app).
-
-**Validation.** On a real session, the formula reproduces Claude Code's own
-`costUSD` exactly: 8 input + 682 output + 231,276 cache-read +
-22,241 one-hour cache-write tokens on Opus 5.5 = $0.2378552. Pricing those
-1-hour writes at the 5-minute rate would give $0.171, which is 28% too low.
+- **Displayed prices** come from litellm's
+  [`model_prices_and_context_window.json`](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json),
+  refreshed daily. When the prompt is over a model's long-prompt threshold
+  (200k tokens, Haiku 5.5: 100k) and the model has long-prompt prices, those
+  are shown. In fast mode the prices come from Anthropic's
+  [pricing page](https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing);
+  if its layout changes, the last good values stay in use and
+  `tachobar refresh` says so.
+- **Token counts.** Claude Code writes one transcript line per content block
+  (thinking, text, tool call), and each line repeats the same usage, so each
+  API response is counted once. Read positions are cached per session, so only
+  newly written lines are read.
+- **Currency.** USD amounts are converted with the latest ECB reference rate
+  from [frankfurter.app](https://frankfurter.app).
 
 ### Limits
 
@@ -267,10 +234,9 @@ against transcripts.
 
 ## Data and privacy
 
-tachobar reads transcripts only for token counts and model ids. Its only
+tachobar reads transcripts only for token counts. Its only
 network traffic is a daily set of HTTPS GETs: GitHub (litellm pricing),
-platform.claude.com (Anthropic's pricing page, for fast-mode and data residency
-prices) and frankfurter.app (exchange rates). A background process makes them
+platform.claude.com (Anthropic's pricing page, for fast-mode prices) and frankfurter.app (exchange rates). A background process makes them
 with a small built-in HTTPS client (rustls, TLS 1.2+), so it never delays
 rendering and needs no `curl`. It honours `HTTPS_PROXY` / `NO_PROXY`.
 Certificates are checked against a bundled Mozilla root list; behind a
