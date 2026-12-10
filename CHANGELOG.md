@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.8]
+
+### Fixed
+
+- The downloaded price file contains cache prices again, for other tools that
+  read it.
+
+### Changed
+
+- Bundled exchange rates and prices refreshed.
+
 ## [0.1.7]
 
 ### Fixed

@@ -50,6 +50,18 @@ pub struct ModelPrice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_cost_per_token: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_token_cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_token_cost_above_1hr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_token_cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_token_cost_above_200k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_token_cost_above_1hr_above_200k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_token_cost_above_200k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_cost_per_token_above_200k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_cost_per_token_above_200k_tokens: Option<f64>,
@@ -466,6 +478,28 @@ mod tests {
         };
         assert_eq!(at(200_000), Some((3e-6, 15e-6)));
         assert_eq!(at(200_001), Some((6e-6, 22.5e-6)));
+    }
+
+    #[test]
+    fn downloaded_prices_keep_cache_prices_for_other_tools() {
+        let prices = serde_json::json!({
+            "input_cost_per_token": 4e-6,
+            "output_cost_per_token": 20e-6,
+            "cache_creation_input_token_cost": 5e-6,
+            "cache_creation_input_token_cost_above_1hr": 8e-6,
+            "cache_read_input_token_cost": 2e-7,
+            "cache_creation_input_token_cost_above_200k_tokens": 10e-6,
+            "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 16e-6,
+            "cache_read_input_token_cost_above_200k_tokens": 4e-7,
+        });
+        let mut entry = prices.clone();
+        entry["litellm_provider"] = "anthropic".into();
+        let body = serde_json::json!({ "claude-opus-5-5": entry }).to_string();
+        let models = extract_from_litellm(&body).unwrap();
+        assert_eq!(
+            serde_json::to_value(&models["claude-opus-5-5"]).unwrap(),
+            prices
+        );
     }
 
     #[test]
