@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.7]
+
 ### Fixed
 
 - Burn rate tokens include dynamic workflow agents, which were left out.
@@ -19,6 +21,8 @@ All notable changes to this project are documented here. The format follows
 
 - Running subagent transcripts are read incrementally instead of in full on
   every render.
+
+- Bundled exchange rates and prices refreshed.
 
 ### Security
 
