@@ -124,6 +124,7 @@ fn session_totals_and_cache_reuse() {
         "agent-b.jsonl",
         "agent-c.jsonl",
         "agent-d.jsonl",
+        "workflows/wf_1/agent-e.jsonl",
     ]
     .iter()
     .map(|f| file_cost(&subagent(f), &p).tokens)

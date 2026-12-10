@@ -235,6 +235,22 @@ pub fn subagents_dir(transcript: &Path) -> Option<PathBuf> {
     Some(transcript.parent()?.join(stem).join("subagents"))
 }
 
+/// Collect every `agent-*.jsonl` under `dir`. Dynamic workflows keep theirs in
+/// `workflows/<run-id>/`.
+fn agent_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if ent.file_type().is_ok_and(|t| t.is_dir()) {
+            agent_files(&ent.path(), out);
+        } else if name.starts_with("agent-") && name.ends_with(".jsonl") {
+            out.push(ent.path());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 struct FileStamp {
     size: u64,
@@ -297,20 +313,22 @@ pub fn session_usage(transcript: &Path, session_id: &str) -> SessionUsage {
     let mut out = SessionUsage::default();
     let mut seen = Vec::new();
     if let Some(dir) = subagents_dir(transcript) {
-        let files: Vec<_> = fs::read_dir(&dir)
-            .map(|rd| rd.flatten().collect())
-            .unwrap_or_default();
-        for ent in files {
-            let name = ent.file_name().to_string_lossy().into_owned();
-            if !(name.starts_with("agent-") && name.ends_with(".jsonl")) {
+        let mut files = Vec::new();
+        agent_files(&dir, &mut files);
+        for path in files {
+            let name = path
+                .strip_prefix(&dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let Ok(meta) = fs::metadata(&path) else {
                 continue;
-            }
-            let Ok(meta) = ent.metadata() else { continue };
+            };
             let (size, mtime) = stamp(&meta);
             let tokens = match cache.subagents.get(&name) {
                 Some(s) if s.size == size && s.mtime == mtime => s.tokens,
                 _ => {
-                    let tokens = file_tokens(&ent.path());
+                    let tokens = file_tokens(&path);
                     cache.subagents.insert(
                         name.clone(),
                         FileStamp {
@@ -364,7 +382,9 @@ fn scan_main(path: &Path, state: &mut MainScan) {
         let Some((key, entry)) = parse_line(line) else {
             continue;
         };
-        if key.is_some() && key == state.last_key {
+        // Code mode writes zero-usage `<synthetic>` lines for inner tool calls
+        // between the content blocks of one response.
+        if entry.usage.is_empty() || (key.is_some() && key == state.last_key) {
             continue;
         }
         state.tokens += entry.usage.total_tokens();
@@ -430,6 +450,18 @@ mod tests {
         scan_main(&p, &mut st);
         assert_eq!(st.tokens, 162 + 13);
         assert_eq!(st.offset, DUP.len() as u64);
+    }
+
+    #[test]
+    fn scan_main_counts_code_mode_response_once() {
+        let dir = crate::testutil::tempdir();
+        let p = dir.path().join("s.jsonl");
+        let block = DUP.lines().next().unwrap();
+        let inner = r#"{"type":"assistant","isVirtual":true,"message":{"id":"v1","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}"#;
+        fs::write(&p, format!("{block}\n{inner}\n{block}\n")).unwrap();
+        let mut st = MainScan::default();
+        scan_main(&p, &mut st);
+        assert_eq!(st.tokens, 162);
     }
 
     #[test]

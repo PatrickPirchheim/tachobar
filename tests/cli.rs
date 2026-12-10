@@ -205,9 +205,30 @@ stale_days = 100000
     );
     assert!(!out.contains("...") && !out.contains('\u{2026}'));
     assert!(run("claude-sonnet-5").starts_with("project Sonnet 5 "));
+    assert!(run("claude-fable-5-2").starts_with("project Fable 5.2 "));
     assert!(run("claude-haiku-4-5-20251001").starts_with("project Haiku 4.5 "));
     assert!(run("claude-opus-5-5-fast").starts_with("project claude-opus-5-5-fast "));
     assert!(run("acme-x").starts_with("project acme-x "));
+}
+
+#[test]
+fn price_follows_prompt_size_and_fast_mode() {
+    let sb = Sandbox::new("segments = [\"price\"]\n[thresholds]\nstale_days = 100000\n");
+    std::fs::remove_file(sb.dir.path().join("cache/pricing.json")).unwrap();
+    let price = |model: &str, input_tokens: u64, fast: bool| {
+        let input = serde_json::json!({
+            "model": { "id": model },
+            "fast_mode": fast,
+            "context_window": { "current_usage": { "input_tokens": input_tokens } }
+        });
+        sb.run(&input.to_string(), &[])
+    };
+    // Haiku 5.5 bills prompts over 100k tokens at 5x: $0.1 -> $0.5, $0.5 -> $2.5.
+    assert_eq!(price("claude-haiku-5-5", 100_000, false), "$0.1/$0.5/M\n");
+    assert_eq!(price("claude-haiku-5-5", 100_001, false), "$0.5/$2.5/M\n");
+    // Opus 5.5 fast mode is 2x: $4 -> $8, $20 -> $40.
+    assert_eq!(price("claude-opus-5-5", 2_000, false), "$4/$20/M\n");
+    assert_eq!(price("claude-opus-5-5", 2_000, true), "$8/$40/M\n");
 }
 
 #[test]

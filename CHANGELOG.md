@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Burn rate tokens include dynamic workflow agents, which were left out.
+- Burn rate tokens no longer count a Code Mode response twice.
+- The price segment follows the rates in effect: Haiku 5.5 over 100,000 tokens
+  and fast mode showed the standard price.
+- A raw Fable model id shows family and version (`Fable 5.2`).
+
 ## [0.1.6]
 
 ### Fixed

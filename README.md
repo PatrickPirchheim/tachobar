@@ -19,7 +19,7 @@ that shows **what your session really costs**, in your own currency.
 | **4** `€3.51/€17.54/M`     | List price per **1 million tokens**: input / output, in your currency. Cache reads and writes are priced from these (see below). `?/?/M` means the model is not in the price list yet.                    |
 | **5** `142k/1M ctx (14%)`  | Tokens **currently in the context window** / the window's size, and the share used. Green below 50%, yellow from 50%, orange from 80%, red from 95%. Time to `/compact` when it turns red.                 |
 | **6** `€11.20`             | **Session cost** so far at list price: Claude Code's `total_cost_usd`, which already includes all subagents. Same color as the model.                                                            |
-| **7** `327 tok/s`          | Burn rate: tokens processed per second over the last hour of samples, all kinds (input, cache, output), main conversation and subagents. Cache reads dominate, so this is throughput, not output speed.             |
+| **7** `327 tok/s`          | Burn rate: tokens processed per second over the last hour of samples, all kinds (input, cache, output), main conversation, subagents and workflow agents. Cache reads dominate, so this is throughput, not output speed.             |
 | **8** `€8.54/h`            | Burn rate in money: what the last hour of activity costs per hour. Shown once there is at least a minute of data.                                                                                        |
 | `[…]` in orange      | A warning: unpriced model, stale prices or exchange rates, missing exchange rate.                                                                                  |
 
@@ -177,7 +177,7 @@ stale_days = 7                       # warn when prices or rates are older than 
 | `dir`     | Name of the current directory                                                                  |
 | `model`   | Model display name, colored by its output price                                                |
 | `effort`  | Reasoning effort, from Claude Code, then `CLAUDE_CODE_EFFORT_LEVEL`, then `effortLevel` in settings |
-| `price`   | Input/output list price per 1M tokens                                                          |
+| `price`   | Input/output list price per 1M tokens, at the rate in effect (long prompt, fast mode)          |
 | `context` | Tokens in context / window size, and the percentage                                            |
 | `cost`    | Claude Code's `total_cost_usd`, which already includes subagents          |
 | `burn`    | Tokens per second and cost per hour over the last hour (needs at least a minute of data)       |
@@ -263,7 +263,7 @@ against transcripts.
 - A model litellm does not know shows `?` for its price.
 - Exchange rates are ECB daily reference rates, not your card's rate.
 - The tokens/s figure counts all tokens processed (input, cache reads and
-  writes, output) by the main conversation and subagents.
+  writes, output) by the main conversation, subagents and workflow agents.
 
 ## Data and privacy
 

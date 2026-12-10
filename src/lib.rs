@@ -86,6 +86,7 @@ fn family_name(model_id: &str) -> String {
         Some(&"opus") => "Opus",
         Some(&"sonnet") => "Sonnet",
         Some(&"haiku") => "Haiku",
+        Some(&"fable") => "Fable",
         _ => return model_id.to_string(),
     };
     match parts.as_slice() {
@@ -113,14 +114,10 @@ pub fn build_report(input: &Input, env: &Env) -> Report {
         .clone()
         .filter(|n| !n.is_empty() && *n != model_id)
         .unwrap_or_else(|| family_name(&model_id));
-    let price = env.prices.lookup(&model_id).map(|(_, p)| p);
+    let price = env.prices.lookup(&model_id);
     if price.is_none() && !model_id.is_empty() {
         notes.push(format!("unpriced model {model_id}"));
     }
-    let price_per_mtok = price
-        .and_then(|p| p.rates(0))
-        .map(|r| (r.input * 1e6, r.output * 1e6));
-
     let stale_secs = cfg.thresholds.stale_days * 86_400;
     let price_age = env.prices.age_secs(now);
     if price_age > stale_secs {
@@ -146,7 +143,7 @@ pub fn build_report(input: &Input, env: &Env) -> Report {
 
     let context_size = input
         .context_size()
-        .or_else(|| price.and_then(|p| p.max_input_tokens))
+        .or_else(|| price.and_then(|(_, p)| p.max_input_tokens))
         .unwrap_or(200_000);
     let transcript = input
         .transcript_path
@@ -156,6 +153,18 @@ pub fn build_report(input: &Input, env: &Env) -> Report {
     let context_tokens = input
         .context_tokens()
         .or_else(|| transcript.and_then(transcript::context_tokens_from_tail));
+
+    let price_per_mtok = price
+        .and_then(|(key, p)| {
+            if input.fast_mode == Some(true) {
+                let f = env.prices.fast_price(key)?;
+                Some((f.input_cost_per_token, f.output_cost_per_token))
+            } else {
+                let r = p.rates(context_tokens.unwrap_or(0))?;
+                Some((r.input, r.output))
+            }
+        })
+        .map(|(input, output)| (input * 1e6, output * 1e6));
 
     let needs_transcripts = cfg.segments.contains(&Segment::Burn);
     let usage = match (transcript, &input.session_id) {
