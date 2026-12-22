@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use tachobar::{config, currency, http, paths, pricing, refresh, setup, Env};
+use tachobar::{config, currency, http, input::Input, paths, pricing, refresh, setup, Env};
 
 const HELP: &str = "\
 tachobar - Claude Code status line with accurate costs in any currency
@@ -64,12 +64,13 @@ fn render() -> ExitCode {
     let mut stdin = String::new();
     let _ = std::io::stdin().read_to_string(&mut stdin);
     let env = Env::from_system();
-    let line = tachobar::render_statusline(&stdin, &env);
+    let input = Input::parse(&stdin);
+    let line = tachobar::render_statusline(input.as_ref(), &env);
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(line.as_bytes());
     let _ = out.write_all(b"\n");
     let _ = out.flush();
-    tachobar::maybe_refresh(&env);
+    tachobar::maybe_refresh(input.as_ref().ok(), &env);
     ExitCode::SUCCESS
 }
 

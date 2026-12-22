@@ -191,21 +191,22 @@ pub fn build_report(input: &Input, env: &Env) -> Report {
     }
 }
 
-/// Render one status line from raw stdin text.
-pub fn render_statusline(stdin: &str, env: &Env) -> String {
+/// Render one status line from the parsed stdin payload.
+pub fn render_statusline(input: Result<&Input, &String>, env: &Env) -> String {
     let painter = Painter {
         color: !env.no_color,
     };
-    let input = match Input::parse(stdin) {
+    let input = match input {
         Ok(i) => i,
         Err(e) => return render::wrap(&[format!("tachobar: {e}")], env.width),
     };
-    let report = build_report(&input, env);
+    let report = build_report(input, env);
     render::wrap(&render::segments(&report, &env.config, &painter), env.width)
 }
 
-/// Start a background refresh if data is due and auto-refresh is on.
-pub fn maybe_refresh(env: &Env) {
+/// Start a background refresh if auto-refresh is on and data is due or the
+/// Claude model in use has no price.
+pub fn maybe_refresh(input: Option<&Input>, env: &Env) {
     if !env.config.auto_refresh || std::env::var_os("TACHOBAR_NO_REFRESH").is_some() {
         return;
     }
@@ -218,7 +219,13 @@ pub fn maybe_refresh(env: &Env) {
             env.fx.age_secs(now)
         }
     });
+    let missing_price = input.is_some_and(|i| {
+        let id = i.model.id.as_deref().unwrap_or_default();
+        env.prices
+            .misses_claude_price(id, i.fast_mode == Some(true))
+    });
     if refresh::due(
+        missing_price,
         env.prices.age_secs(now),
         env.prices.source == Source::Cache,
         fx_age,

@@ -193,12 +193,13 @@ dependencies = [
 
 [[package]]
 name = "tachobar"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "rustls",
  "serde",
  "serde_json",
  "webpki-roots",
+ "windows-sys",
 ]
 
 [[package]]

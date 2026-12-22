@@ -1,14 +1,16 @@
 //! Daily download of pricing and FX data.
 //!
-//! Rendering never waits on the network: when data is older than a day, the
-//! renderer starts `tachobar refresh --quiet` as a detached background process
-//! and renders with what it has. At most one attempt per hour is made, so an
-//! offline machine does not spawn a process on every render.
+//! Rendering never waits on the network: when data is older than a day or has no
+//! price for the Claude model in use, the renderer starts
+//! `tachobar refresh --quiet` as a detached background process and renders with
+//! what it has. At most one attempt per hour is made, so an offline machine does
+//! not spawn a process on every render.
 
 use std::collections::BTreeMap;
+#[cfg(windows)]
+use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
 
 use crate::currency::{self, FxFile};
 use crate::http;
@@ -103,7 +105,7 @@ pub fn run(need_fx: bool) -> Vec<Result<String, String>> {
 }
 
 /// Write fresh snapshots for the bundled data (maintainers, before a release).
-pub fn write_snapshots(dir: &std::path::Path) -> Result<(), String> {
+pub fn write_snapshots(dir: &Path) -> Result<(), String> {
     let (p, warning) = fetch_pricing()?;
     if let Some(w) = warning {
         return Err(w);
@@ -114,20 +116,27 @@ pub fn write_snapshots(dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_json<T: serde::Serialize>(path: &std::path::Path, v: &T) -> Result<(), String> {
+fn write_json<T: serde::Serialize>(path: &Path, v: &T) -> Result<(), String> {
     let bytes = serde_json::to_vec(v).map_err(|e| e.to_string())?;
     paths::write_atomic(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn write_json_pretty<T: serde::Serialize>(path: &std::path::Path, v: &T) -> Result<(), String> {
+fn write_json_pretty<T: serde::Serialize>(path: &Path, v: &T) -> Result<(), String> {
     let mut bytes = serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     paths::write_atomic(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Should the renderer kick off a background refresh?
-pub fn due(pricing_age: u64, pricing_from_cache: bool, fx_age: Option<u64>, now: u64) -> bool {
-    let stale = !pricing_from_cache
+pub fn due(
+    missing_price: bool,
+    pricing_age: u64,
+    pricing_from_cache: bool,
+    fx_age: Option<u64>,
+    now: u64,
+) -> bool {
+    let stale = missing_price
+        || !pricing_from_cache
         || pricing_age > MAX_AGE_SECS
         || fx_age.is_some_and(|a| a > MAX_AGE_SECS);
     if !stale {
@@ -149,25 +158,61 @@ pub fn spawn_background(need_fx: bool) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let mut cmd = Command::new(exe);
-    cmd.arg("refresh").arg("--quiet");
+    let mut args = vec!["refresh", "--quiet"];
     if !need_fx {
-        cmd.arg("--no-fx");
+        args.push("--no-fx");
     }
-    cmd.stdin(Stdio::null())
+    spawn_detached(&exe, &args);
+}
+
+#[cfg(unix)]
+fn spawn_detached(exe: &Path, args: &[&str]) {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let _ = Command::new(exe)
+        .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+}
+
+/// `std::process::Command` lets a Windows child inherit every inheritable
+/// handle. A refresh holding the status line's pipes would make Claude Code wait
+/// for the download before it sees the end of the output, so nothing is inherited.
+#[cfg(windows)]
+fn spawn_detached(exe: &Path, args: &[&str]) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    let wide = |s: &OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
+    let application = wide(exe.as_os_str());
+    let mut command_line = wide(OsStr::new(&format!("tachobar {}", args.join(" "))));
+    // SAFETY: both strings are NUL-terminated and outlive the call, all-zero is a
+    // valid value for both structs, and the returned handles are closed once.
+    unsafe {
+        let mut startup: STARTUPINFOW = std::mem::zeroed();
+        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut process: PROCESS_INFORMATION = std::mem::zeroed();
+        let started = CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            null(),
+            null(),
+            FALSE,
+            DETACHED_PROCESS,
+            null(),
+            null(),
+            &startup,
+            &mut process,
+        );
+        if started != FALSE {
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+        }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
-    }
-    let _ = cmd.spawn();
 }

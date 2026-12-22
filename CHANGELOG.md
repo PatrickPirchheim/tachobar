@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.9]
+
+### Fixed
+
+- A Claude model without a price starts a price download at the next render,
+  retried hourly. Before, its price stayed `?` until the daily download.
+- On Windows, the status line no longer waits for the background download to
+  finish.
+
+### Changed
+
+- Bundled exchange rates and prices refreshed; they include Opus 5.6 and
+  Sonnet 5.6.
+
 ## [0.1.8]
 
 ### Fixed

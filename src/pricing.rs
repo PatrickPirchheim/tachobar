@@ -218,6 +218,16 @@ impl PriceTable {
             .find_map(|n| self.models.get_key_value(&seg[..n].join("-")))
             .map(|(k, v)| (k.as_str(), v))
     }
+
+    /// A Claude model without a price, which a newer download may have. Other
+    /// models never get one, since only Claude entries are kept.
+    pub fn misses_claude_price(&self, model_id: &str, fast: bool) -> bool {
+        normalize_model_id(model_id).starts_with("claude-")
+            && self
+                .lookup(model_id)
+                .and_then(|(key, p)| self.price(key, p, fast, 0))
+                .is_none()
+    }
 }
 
 /// Lower-case, strip provider prefixes (`anthropic/`, `us.anthropic.`,
@@ -514,8 +524,10 @@ mod tests {
     fn current_models_are_priced() {
         let t = PriceTable::bundled();
         let cases = [
+            ("claude-sonnet-5-6", 2.0, 10.0),
             ("claude-sonnet-5-5", 2.0, 10.0),
             ("claude-sonnet-5", 2.0, 10.0),
+            ("claude-opus-5-6", 4.0, 20.0),
             ("claude-opus-5-5", 4.0, 20.0),
             ("claude-fable-5-1", 10.0, 50.0),
             ("claude-haiku-5-5", 0.1, 0.5),
