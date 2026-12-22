@@ -27,7 +27,8 @@ gh attestation verify tachobar-x86_64-unknown-linux-musl.tar.xz --repo PatrickPi
 - **Writes:** its own cache, state and config directories. It writes
   `~/.claude/settings.json` only when you run `tachobar --init --write`, and
   keeps a `.bak` copy of the previous file.
-- **Network:** at most once a day, HTTPS GET requests (built-in rustls client, fixed URLs,
+- **Network:** once a day, and hourly while the Claude model in use has no price, or
+  litellm or the exchange rates could not be downloaded, HTTPS GET requests (built-in rustls client, fixed URLs,
   no shell, `https` only including redirects, size and time limits) to
   `raw.githubusercontent.com` (litellm pricing JSON), `platform.claude.com`
   (Anthropic's pricing page, for fast mode prices) and

@@ -209,7 +209,7 @@ token counts, for the burn rate.
 
 - **Displayed prices** come from litellm's
   [`model_prices_and_context_window.json`](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json),
-  refreshed daily. When the prompt is over a model's long-prompt threshold
+  refreshed daily, and hourly while the Claude model in use has no price yet. When the prompt is over a model's long-prompt threshold
   (200k tokens, Haiku 5.5: 100k) and the model has long-prompt prices, those
   are shown. In fast mode the prices come from Anthropic's
   [pricing page](https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing);
@@ -227,7 +227,7 @@ token counts, for the burn rate.
 - It is an **estimate at list price**, not your invoice. Negotiated
   discounts and subscription plans (Pro/Max) are not reflected. On a
   subscription, the number is what the usage *would* cost at API prices.
-- A model litellm does not know shows `?` for its price.
+- A model litellm does not know shows `?` for its price until litellm adds it.
 - Exchange rates are ECB daily reference rates, not your card's rate.
 - The tokens/s figure counts all tokens processed (input, cache reads and
   writes, output) by the main conversation, subagents and workflow agents.
@@ -235,7 +235,8 @@ token counts, for the burn rate.
 ## Data and privacy
 
 tachobar reads transcripts only for token counts. Its only
-network traffic is a daily set of HTTPS GETs: GitHub (litellm pricing),
+network traffic is a daily set of HTTPS GETs (hourly while the Claude model
+in use has no price, or litellm or the exchange rates could not be downloaded): GitHub (litellm pricing),
 platform.claude.com (Anthropic's pricing page, for fast-mode prices) and frankfurter.app (exchange rates). A background process makes them
 with a small built-in HTTPS client (rustls, TLS 1.2+), so it never delays
 rendering and needs no `curl`. It honours `HTTPS_PROXY` / `NO_PROXY`.

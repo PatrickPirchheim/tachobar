@@ -40,8 +40,21 @@ impl Sandbox {
         Sandbox { dir }
     }
 
-    fn run(&self, stdin: &str, extra_env: &[(&str, &str)]) -> String {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tachobar"));
+    fn attempt_marker(&self) -> PathBuf {
+        self.dir.path().join("cache/refresh-attempt")
+    }
+
+    fn last_attempt(&self) -> Option<std::time::SystemTime> {
+        std::fs::metadata(self.attempt_marker())
+            .and_then(|m| m.modified())
+            .ok()
+    }
+
+    fn command(&self) -> Command {
+        self.configure(Command::new(env!("CARGO_BIN_EXE_tachobar")))
+    }
+
+    fn configure(&self, mut cmd: Command) -> Command {
         cmd.env("TACHOBAR_CACHE_DIR", self.dir.path().join("cache"))
             .env("TACHOBAR_STATE_DIR", self.dir.path().join("state"))
             .env("TACHOBAR_CONFIG", self.dir.path().join("config.toml"))
@@ -53,9 +66,18 @@ impl Sandbox {
             .env_remove("CLAUDE_CODE_EFFORT_LEVEL")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        cmd
+    }
+
+    fn run(&self, stdin: &str, extra_env: &[(&str, &str)]) -> String {
+        let mut cmd = self.command();
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        Self::output(cmd, stdin)
+    }
+
+    fn output(mut cmd: Command, stdin: &str) -> String {
         let mut child = cmd.spawn().unwrap();
         child
             .stdin
@@ -122,6 +144,93 @@ fn unknown_model_is_flagged() {
     let sb = Sandbox::new("segments = [\"model\", \"price\"]\n");
     let out = sb.run(&stdin("claude-opus-9-9", 1.0), &[]);
     assert_eq!(out, "Opus 5.5 ?/?/M [unpriced model claude-opus-9-9]\n");
+}
+
+/// Accepts connections but never answers, so a refresh hangs until its timeout.
+struct SilentProxy(std::net::TcpListener);
+
+impl SilentProxy {
+    fn new() -> SilentProxy {
+        SilentProxy(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+    }
+
+    /// Render with refreshes on; fails if the render waits for the refresh.
+    fn render(&self, mut cmd: Command, stdin: &str) {
+        let url = format!("http://{}", self.0.local_addr().unwrap());
+        cmd.env_remove("TACHOBAR_NO_REFRESH")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("https_proxy", &url)
+            .env("HTTPS_PROXY", &url);
+        let start = std::time::Instant::now();
+        Sandbox::output(cmd, stdin);
+        let took = start.elapsed();
+        assert!(
+            took.as_secs() < 10,
+            "render waited for the refresh: {took:?}"
+        );
+    }
+}
+
+#[test]
+fn missing_claude_price_starts_a_refresh_at_most_hourly() {
+    let sb = Sandbox::new("");
+    let proxy = SilentProxy::new();
+    let render = |model: &str| proxy.render(sb.command(), &stdin(model, 1.0));
+    render("claude-opus-5-5");
+    assert_eq!(sb.last_attempt(), None, "fresh prices, priced model");
+    render("acme-x");
+    assert_eq!(sb.last_attempt(), None, "not a Claude model");
+
+    render("claude-opus-9-9");
+    let first = sb.last_attempt();
+    assert!(first.is_some(), "fresh prices, unpriced Claude model");
+    proxy.0.accept().expect("the refresh goes online");
+    render("claude-opus-9-9");
+    assert_eq!(sb.last_attempt(), first, "retried within the hour");
+
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    std::fs::File::options()
+        .write(true)
+        .open(sb.attempt_marker())
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
+    render("claude-opus-9-9");
+    assert!(sb.last_attempt() > first, "not retried after an hour");
+}
+
+#[test]
+fn missing_fast_mode_price_starts_a_refresh() {
+    let sb = Sandbox::new("");
+    let path = sb.dir.path().join("cache/pricing.json");
+    let mut prices: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    prices["fast_mode"] = serde_json::json!({
+        "claude-opus-5": { "input_cost_per_token": 1e-5, "output_cost_per_token": 5e-5 }
+    });
+    std::fs::write(&path, prices.to_string()).unwrap();
+    let proxy = SilentProxy::new();
+    let mut input: serde_json::Value =
+        serde_json::from_str(&stdin("claude-opus-5-5", 1.0)).unwrap();
+    proxy.render(sb.command(), &input.to_string());
+    assert_eq!(sb.last_attempt(), None, "standard price is known");
+    input["fast_mode"] = true.into();
+    proxy.render(sb.command(), &input.to_string());
+    assert!(sb.last_attempt().is_some(), "fast mode price is missing");
+}
+
+/// Windows PowerShell hands its children extra inheritable copies of its pipes.
+#[cfg(windows)]
+#[test]
+fn refresh_does_not_hold_the_output_of_windows_powershell() {
+    let sb = Sandbox::new("");
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-Command"])
+        .arg(format!("& '{}'", env!("CARGO_BIN_EXE_tachobar")));
+    let proxy = SilentProxy::new();
+    proxy.render(sb.configure(cmd), &stdin("claude-opus-9-9", 1.0));
+    proxy.0.accept().expect("the refresh goes online");
 }
 
 #[test]
